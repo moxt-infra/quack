@@ -5,8 +5,13 @@ from __future__ import annotations
 import hashlib
 import re
 import sys
+import threading
 import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,14 +19,110 @@ from loguru import logger
 from pydantic import Field
 
 from quack.config import Config
-from quack.exceptions import CacheCorruptionError, CacheSecurityError, CloudStorageTransientError
+from quack.exceptions import (
+    CacheCorruptionError,
+    CacheSecurityError,
+    CloudStorageTransientError,
+    CommandTerminatedError,
+)
 from quack.models.base import BaseModel
 from quack.models.command import Command
 from quack.models.dependency import Dependency, DependencyTypeTarget
+from quack.services.command_manager import CommandManager
+from quack.services.workspace import WORKSPACE_WRITE_LOCK
 from quack.utils.formatter import format_duration
 
 if TYPE_CHECKING:
     from quack.cache import TargetCacheBackendType
+
+
+class RunAbortedError(Exception):
+    """Another target in the same run failed, so this one stopped before starting more work."""
+
+
+class TargetRun:
+    """State shared by one top-level execution across its dependency graph.
+
+    Remote cache lookups, downloads and uploads share the `jobs` budget. A slot is held only around those calls,
+    never while waiting for dependencies, so nested waits cannot deadlock. Workspace writes (builds and cache
+    restores) take the process-wide workspace lock and run one at a time. A target shared by several dependents
+    executes once; once any target fails, the others start no further work, matching sequential execution.
+    """
+
+    def __init__(self, jobs: int) -> None:
+        self._io_slots = threading.BoundedSemaphore(jobs)
+        self._executions: dict[str, Future[None]] = {}
+        self._lock = threading.Lock()
+        self._failed = threading.Event()
+
+    @classmethod
+    def from_config(cls, config: Config) -> TargetRun:
+        return cls(config.jobs)
+
+    def claim(self, name: str) -> tuple[Future[None], bool]:
+        with self._lock:
+            execution = self._executions.get(name)
+            if execution is not None:
+                return execution, False
+            execution = Future()
+            self._executions[name] = execution
+            return execution, True
+
+    def record_failure(self, error: BaseException) -> None:
+        if not isinstance(error, (RunAbortedError, CommandTerminatedError)):
+            self._failed.set()
+
+    def raise_if_stopped(self) -> None:
+        if CommandManager.get().terminating:
+            raise CommandTerminatedError("Quack is terminating; remaining work was skipped")
+        if self._failed.is_set():
+            raise RunAbortedError("Another target failed; remaining work was skipped")
+
+    @contextmanager
+    def io_slot(self, timings: dict[str, float], phase: str) -> Iterator[None]:
+        with self._io_slots:
+            self.raise_if_stopped()
+            with _timed(timings, phase):
+                yield
+
+    @contextmanager
+    def workspace_write(self, timings: dict[str, float], phase: str) -> Iterator[None]:
+        with WORKSPACE_WRITE_LOCK:
+            self.raise_if_stopped()
+            with _timed(timings, phase):
+                yield
+
+
+def _run_concurrently(calls: list[Callable[[], None]]) -> list[BaseException]:
+    """Run calls on daemon threads and return their errors in submission order.
+
+    Daemon threads let an interrupted Quack exit without waiting for in-flight downloads, as the sequential version
+    did; cache files are written to temporary paths and renamed, so an abandoned download leaves no partial entry.
+    """
+    futures: list[Future[None]] = []
+    for call in calls:
+        future: Future[None] = Future()
+
+        def run(call: Callable[[], None] = call, future: Future[None] = future) -> None:
+            try:
+                call()
+            except BaseException as error:
+                future.set_exception(error)
+            else:
+                future.set_result(None)
+
+        threading.Thread(target=run, daemon=True).start()
+        futures.append(future)
+    return [error for future in futures if (error := future.exception()) is not None]
+
+
+@contextmanager
+def _timed(timings: dict[str, float], phase: str) -> Iterator[None]:
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        timings[phase] = timings.get(phase, 0.0) + time.monotonic() - start
 
 
 class TargetExecutionMode(Enum):
@@ -77,10 +178,33 @@ class Target(BaseModel):
             logger.debug(f"- {dep.display_name}: {dep.checksum_value}")
         return hashlib.sha256(repr(hash_tuple).encode("utf-8")).hexdigest()
 
-    def prepare_deps(self, config: Config, app_name: str, cache_backend: type[TargetCacheBackendType]) -> None:
-        for dep in self.dependencies:
-            if isinstance(dep, DependencyTypeTarget):
-                dep.target.execute(config, app_name, cache_backend)
+    def prepare_deps(
+        self, config: Config, app_name: str, cache_backend: type[TargetCacheBackendType], run: TargetRun
+    ) -> None:
+        targets = [dep.target for dep in self.dependencies if isinstance(dep, DependencyTypeTarget)]
+        errors = _run_concurrently(
+            [partial(target.execute_once, config, app_name, cache_backend, run) for target in targets]
+        )
+        primary = [error for error in errors if not isinstance(error, (RunAbortedError, CommandTerminatedError))]
+        for error in primary:
+            logger.error(f"Target {self.name} 的依赖执行失败：{error!r}")
+        if errors:
+            raise (primary or errors)[0]
+
+    def execute_once(
+        self, config: Config, app_name: str, cache_backend: type[TargetCacheBackendType], run: TargetRun
+    ) -> None:
+        execution, owner = run.claim(self.name)
+        if not owner:
+            execution.result()
+            return
+        try:
+            self.execute(config, app_name, cache_backend, run=run)
+        except BaseException as error:
+            run.record_failure(error)
+            execution.set_exception(error)
+            raise
+        execution.set_result(None)
 
     def execute(
         self,
@@ -88,8 +212,12 @@ class Target(BaseModel):
         app_name: str,
         cache_backend: type[TargetCacheBackendType],
         mode: TargetExecutionMode = TargetExecutionMode.NORMAL,
+        run: TargetRun | None = None,
     ) -> None:
         from quack.cache import TargetCache
+
+        run = run or TargetRun.from_config(config)
+        timings: dict[str, float] = {}
 
         start_time = time.time()
 
@@ -97,12 +225,13 @@ class Target(BaseModel):
         logger.info(f"Target {self.name} Checksum 值：{self.checksum_value}")
 
         if mode == TargetExecutionMode.DEPS_ONLY:
-            self.prepare_deps(config, app_name, cache_backend)
+            self.prepare_deps(config, app_name, cache_backend, run)
         else:
             logger.info(f"正在查找 Target {self.name} 的缓存...")
             cache = TargetCache(config, app_name, self, cache_backend)
             try:
-                cache_exists = cache.hit()
+                with run.io_slot(timings, "查找缓存"):
+                    cache_exists = cache.hit()
             except CloudStorageTransientError as e:
                 if mode == TargetExecutionMode.LOAD_ONLY:
                     raise
@@ -111,34 +240,42 @@ class Target(BaseModel):
 
             if mode == TargetExecutionMode.LOAD_ONLY:
                 if cache_exists:
-                    logger.info("找到缓存，直接从缓存加载...")
-                    cache.load()
+                    logger.info(f"找到 Target {self.name} 的缓存，直接从缓存加载...")
+                    with run.io_slot(timings, "加载缓存"):
+                        cache.load()
                 else:
-                    logger.error("未找到缓存，无法进行加载")
+                    logger.error(f"未找到 Target {self.name} 的缓存，无法进行加载")
                     sys.exit(1)
             else:
                 if not cache_exists:
                     logger.info(f"未找到对应的缓存，开始重新生成缓存：{self.operations.build.command}")
-                    self.prepare_deps(config, app_name, cache_backend)
-                    self.operations.build.execute()
+                    self.prepare_deps(config, app_name, cache_backend, run)
+                    with run.workspace_write(timings, "构建"):
+                        self.operations.build.execute()
 
                 if cache_exists:
-                    logger.info("找到缓存，直接从缓存加载...")
+                    logger.info(f"找到 Target {self.name} 的缓存，直接从缓存加载...")
                     try:
-                        cache.load()
+                        with run.io_slot(timings, "加载缓存"):
+                            cache.load()
                     except (CloudStorageTransientError, CacheCorruptionError) as e:
                         logger.warning(f"缓存加载失败，将重新生成 Target {self.name}：{e}")
-                        self.prepare_deps(config, app_name, cache_backend)
-                        self.operations.build.execute()
+                        self.prepare_deps(config, app_name, cache_backend, run)
+                        with run.workspace_write(timings, "构建"):
+                            self.operations.build.execute()
                         cache_exists = False
 
                 if not cache_exists:
-                    logger.info(f"正在存入缓存，路径：{self.cache_path}")
+                    logger.info(f"正在存入 Target {self.name} 的缓存，路径：{self.cache_path}")
                     try:
-                        cache.save()
+                        with run.io_slot(timings, "上传缓存"):
+                            cache.save()
                     except CloudStorageTransientError as e:
                         logger.warning(f"上传缓存失败，将跳过云端缓存：{e}")
 
         elapsed = time.time() - start_time
         logger.success(f"Target {self.name} 执行完毕！")
+        if timings:
+            breakdown = "，".join(f"{phase} {seconds:.2f}s" for phase, seconds in timings.items())
+            logger.info(f"Target {self.name} 耗时明细：{breakdown}")
         logger.info(f"执行耗时: {format_duration(elapsed)}")

@@ -83,6 +83,8 @@ class Config(BaseSettings):
     cache_access: CacheAccess = CacheAccess.READ_WRITE
     cache_namespace: str = "default"
     cache_limits: CacheLimits = Field(default_factory=CacheLimits)
+    # Concurrent remote cache lookups, downloads and uploads across the whole dependency graph.
+    jobs: int = Field(default=8, ge=1)
 
     model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
         hide_input_in_errors=True,
@@ -126,6 +128,7 @@ class Config(BaseSettings):
         """为子进程设置环境变量"""
         os.environ["QUACK_CACHE"] = self.cache
         os.environ["QUACK_CACHE_ACCESS"] = self.cache_access.value
+        os.environ["QUACK_JOBS"] = str(self.jobs)
         os.environ["QUACK_CACHE_NAMESPACE"] = self.cache_namespace
 
 

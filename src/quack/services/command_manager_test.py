@@ -83,3 +83,57 @@ class CommandManagerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_concurrent_registration_keeps_one_instance_and_a_consistent_list():
+    import threading
+    from unittest.mock import Mock
+
+    from quack.models.command import Command
+    from quack.services.command_manager import CommandManager
+
+    CommandManager._instance = None
+    instances, commands = [], [Mock(spec=Command) for _ in range(200)]
+    barrier = threading.Barrier(20)
+
+    def worker(chunk):
+        barrier.wait()
+        manager = CommandManager.get()
+        instances.append(manager)
+        for command in chunk:
+            manager.register(command)
+            manager.unregister(command)
+
+    threads = [threading.Thread(target=worker, args=(commands[i::20],)) for i in range(20)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len({id(instance) for instance in instances}) == 1
+    assert CommandManager.get()._active_commands == []
+
+
+def test_commands_are_refused_once_termination_begins():
+    from unittest.mock import Mock
+
+    import pytest
+
+    from quack.exceptions import CommandTerminatedError
+    from quack.models.command import Command
+    from quack.services.command_manager import CommandManager
+
+    CommandManager._instance = None
+    manager = CommandManager.get()
+    started = Mock(spec=Command)
+    manager.start(started, Mock())
+
+    manager.terminate_all()
+
+    started.terminate.assert_called_once()
+    spawn = Mock()
+    with pytest.raises(CommandTerminatedError):
+        manager.start(Mock(spec=Command), spawn)
+    spawn.assert_not_called()
+    assert manager.terminating
+    CommandManager._instance = None

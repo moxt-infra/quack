@@ -4,13 +4,14 @@ import fnmatch
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import NoReturn
+from typing import ClassVar, NoReturn
 
-import boto3
 from boto3.exceptions import Boto3Error
+from boto3.session import Session
 from botocore.config import Config as BotocoreConfig
 from botocore.exceptions import (
     BotoCoreError,
@@ -114,6 +115,20 @@ def _raise_cloud_storage_error(message: str, path: str, error: Exception) -> NoR
 class CloudClient:
     """统一的云存储客户端（支持 OSS 和 S3，使用 boto3）"""
 
+    _shared: ClassVar[dict[str, "CloudClient"]] = {}
+    _shared_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def shared(cls, config: CloudConfig, limits: CacheLimits) -> "CloudClient":
+        """One thread-safe client per configuration, so concurrent targets reuse its connection pool."""
+        key = config.model_dump_json() + limits.model_dump_json()
+        with cls._shared_lock:
+            client = cls._shared.get(key)
+            if client is None:
+                client = cls(config, limits)
+                cls._shared[key] = client
+            return client
+
     def __init__(self, config: CloudConfig, limits: CacheLimits):
         self._prefix = config.prefix
         self._limits = limits
@@ -135,14 +150,6 @@ class CloudClient:
             raise ValueError("Cache bucket is required")
         self._bucket_name = parts[0]
         self._base_path = parts[1].rstrip("/") if len(parts) > 1 else ""
-        credentials = {}
-        if config.access_key_id:
-            credentials = {
-                "aws_access_key_id": config.access_key_id,
-                "aws_secret_access_key": config.access_key_secret,
-            }
-            if config.session_token:
-                credentials["aws_session_token"] = config.session_token
         endpoint = config.endpoint
         if self._protocol == "oss":
             if not endpoint:
@@ -153,12 +160,16 @@ class CloudClient:
             )
         region = config.region or ("auto" if ".r2.cloudflarestorage.com" in endpoint else "us-east-1")
         try:
-            self._client = boto3.client(
+            # A dedicated session: boto3's default session is not thread-safe, while the client it creates is.
+            self._client = Session().client(
                 "s3",
                 endpoint_url=endpoint or None,
                 region_name=region,
                 config=transport_config,
-                **credentials,
+                # Unset values leave boto3 on its default credential chain, as omitting them did.
+                aws_access_key_id=config.access_key_id or None,
+                aws_secret_access_key=config.access_key_secret or None,
+                aws_session_token=config.session_token or None,
             )
         except NoCredentialsError as error:
             raise CloudStorageError("Cache authentication failed") from error
@@ -246,6 +257,11 @@ class CloudClient:
                 os.unlink(temporary_path)
 
     def read(self, path: str) -> str | None:
+        result = self.read_with_modified_time(path)
+        return None if result is None else result[0]
+
+    def read_with_modified_time(self, path: str) -> tuple[str, datetime | None] | None:
+        """读取小文件内容，并返回存储服务记录的最后修改时间；对象不存在时返回 None"""
         try:
             response = self._client.get_object(Bucket=self._bucket_name, Key=self._get_object_key(path))
             body = response["Body"]
@@ -253,7 +269,7 @@ class CloudClient:
                 data = body.read(1024**2 + 1)
                 if len(data) > 1024**2:
                     raise CacheSecurityError("Cache metadata exceeds its size limit")
-                return data.decode("utf-8")
+                return data.decode("utf-8"), response.get("LastModified")
             finally:
                 body.close()
         except ClientError as error:

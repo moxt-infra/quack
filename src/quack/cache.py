@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,6 +27,7 @@ from quack.exceptions import (
     ConfigError,
 )
 from quack.models.target import Target
+from quack.services.workspace import WORKSPACE_WRITE_LOCK
 from quack.utils.archiver import Archiver
 from quack.utils.ci_environment import CIEnvironment
 from quack.utils.cloud import CloudClient
@@ -96,12 +98,13 @@ class TargetCacheBackendTypeLocal:
         size = os.path.getsize(archive_path)
         logger.info(f"正在从本地加载 Target {target.name} 的缓存（大小：{format_size(size)}）...")
         try:
-            Archiver.extract(
-                archive_path,
-                outputs=target.outputs.paths,
-                expected_checksum=metadata.file_checksum,
-                limits=self._config.cache_limits,
-            )
+            with WORKSPACE_WRITE_LOCK:
+                Archiver.extract(
+                    archive_path,
+                    outputs=target.outputs.paths,
+                    expected_checksum=metadata.file_checksum,
+                    limits=self._config.cache_limits,
+                )
         except zstd.ZstdError as e:
             raise CacheCorruptionError(f"缓存归档解压失败：{archive_path}") from e
         metadata_path = self.get_metadata_path(target)
@@ -114,9 +117,11 @@ class TargetCacheBackendTypeLocal:
         archive_path = self.get_archive_path(target)
         logger.debug(f"正在保存缓存到本地路径 {archive_path}...")
 
-        Archiver.archive(target.outputs.paths, archive_path)
+        # Reading outputs under the write lock keeps a concurrent restore's temporary files out of the archive.
+        with WORKSPACE_WRITE_LOCK:
+            Archiver.archive(target.outputs.paths, archive_path)
         size = os.path.getsize(archive_path)
-        logger.info(f"已生成缓存（大小：{format_size(size)}）")
+        logger.info(f"已生成 Target {target.name} 的缓存（大小：{format_size(size)}）")
         Metadata.generate(
             self.get_archive_path(target),
             self.get_metadata_path(target),
@@ -175,6 +180,8 @@ class TargetCacheBackendTypeCloud:
     NAME: str = "cloud"
 
     CACHE_EXPIRE_DAYS: int = 15
+    # Expiry is measured in days, so metadata touched within this interval needs no new write to stay alive.
+    ACCESS_REFRESH_INTERVAL: timedelta = timedelta(days=1)
 
     def __init__(self, config: Config, app_name: str) -> None:
         self._config: Config = config
@@ -182,6 +189,8 @@ class TargetCacheBackendTypeCloud:
         self._cache_base_path: str = os.path.join(".quack-cache-v2", app_name)
         self._local_backend: TargetCacheBackendTypeLocal | None = None
         self._cloud_client = None
+        # The hit check reads the metadata; loading reuses it instead of fetching the same object again.
+        self._remote_metadata: dict[str, tuple[str, datetime | None]] = {}
 
     @property
     def local_backend(self) -> TargetCacheBackendTypeLocal:
@@ -194,7 +203,7 @@ class TargetCacheBackendTypeCloud:
         if self._cloud_client is None:
             if self._config.cache_access == CacheAccess.NONE:
                 raise ConfigError("Remote cache access is disabled")
-            self._cloud_client = CloudClient(self._config.cloud, self._config.cache_limits)
+            self._cloud_client = CloudClient.shared(self._config.cloud, self._config.cache_limits)
         return self._cloud_client
 
     def get_cache_path(self, target: Target) -> str:
@@ -252,11 +261,19 @@ class TargetCacheBackendTypeCloud:
             )
 
     def exists(self, target: Target) -> bool:
-        return self.cloud_client.exists(self.get_metadata_path(target))
+        result = self.cloud_client.read_with_modified_time(self.get_metadata_path(target))
+        if result is None:
+            self._remote_metadata.pop(target.name, None)
+            return False
+        self._remote_metadata[target.name] = result
+        return True
 
     def update_access_time(self, target: Target) -> None:
         """重新上传一次 metadata 文件，来标识其被访问过"""
         if self._config.cache_access != CacheAccess.READ_WRITE:
+            return
+        modified = self._remote_metadata.get(target.name, (None, None))[1]
+        if modified is not None and datetime.now(modified.tzinfo) - modified < self.ACCESS_REFRESH_INTERVAL:
             return
         try:
             metadata = self.local_backend.read_metadata(target)
@@ -285,15 +302,26 @@ class TargetCacheBackendTypeCloud:
         shutil.rmtree(self.local_backend.get_cache_path(target), ignore_errors=True)
         try:
             logger.info(f"正在从云存储加载 Target {target.name} 的缓存...")
+            download_start = time.monotonic()
             # Metadata names the exact archive, so a concurrent producer cannot swap the bytes between the two reads.
-            self.cloud_client.download(
-                self.get_metadata_path(target), self.local_backend.get_metadata_path(target), max_bytes=1024**2
-            )
+            remote_metadata = self._remote_metadata.get(target.name)
+            local_metadata_path = self.local_backend.get_metadata_path(target)
+            if remote_metadata is None:
+                self.cloud_client.download(self.get_metadata_path(target), local_metadata_path, max_bytes=1024**2)
+            else:
+                os.makedirs(os.path.dirname(local_metadata_path), exist_ok=True)
+                with open(local_metadata_path, "w", encoding="utf-8") as file:
+                    file.write(remote_metadata[0])
             metadata = self.local_backend.read_metadata(target)
             self.cloud_client.download(
                 self.get_archive_path(target, metadata), self.local_backend.get_archive_path(target)
             )
+            extract_start = time.monotonic()
             self.local_backend.load(target)
+            logger.info(
+                f"Target {target.name} 缓存下载 {extract_start - download_start:.2f}s，"
+                f"解压 {time.monotonic() - extract_start:.2f}s"
+            )
         except CloudStorageTransientError:
             shutil.rmtree(self.local_backend.get_cache_path(target), ignore_errors=True)
             raise
@@ -347,17 +375,21 @@ class TargetCacheBackendTypeDev(TargetCacheBackendTypeCloud):
         super().__init__(config, app_name)
         self._cache_base_path: str = os.path.join(".quack-cache-dev-v2", app_name)
         self._ci_cloud_backend: TargetCacheBackendTypeCloud = TargetCacheBackendTypeCloud(config, app_name)
+        # Which prefix the hit check found, so loading does not read the CI metadata again.
+        self._ci_hits: dict[str, bool] = {}
 
     @override
     def exists(self, target: Target) -> bool:
-        if self._ci_cloud_backend.exists(target):
-            return True
-        else:
-            return super().exists(target)
+        ci_hit = self._ci_cloud_backend.exists(target)
+        self._ci_hits[target.name] = ci_hit
+        return ci_hit or super().exists(target)
 
     @override
     def load(self, target: Target, update_access_time: bool = True) -> None:
-        if self._ci_cloud_backend.exists(target):
+        ci_hit = self._ci_hits.get(target.name)
+        if ci_hit is None:
+            ci_hit = self._ci_cloud_backend.exists(target)
+        if ci_hit:
             self._ci_cloud_backend.load(target, update_access_time=False)
         else:
             super().load(target, update_access_time)

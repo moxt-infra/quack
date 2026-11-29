@@ -29,15 +29,19 @@ _interrupted_by_signal = False
 
 
 def _signal_handler(signum: int, _) -> None:
+    # Runs on the main thread at an arbitrary point, possibly while it holds a lock (including the logger's), so it
+    # takes no locks: it writes directly to stderr and leaves exiting to the command manager.
     global _interrupted_by_signal
 
     _interrupted_by_signal = True
 
     if signum == signal.SIGINT:
-        logger.info("用户主动中断执行")
+        os.write(2, "用户主动中断执行\n".encode())
 
-    CommandManager.get().terminate_all()
-    sys.exit(128 + signum)
+    manager = CommandManager._instance
+    if manager is None:
+        raise SystemExit(128 + signum)
+    manager.request_termination(128 + signum)
 
 
 def exit_handler(config: Config, app_name: str) -> None:
@@ -62,6 +66,13 @@ class QuackArgs(argparse.Namespace):
     cache: str
     log_level: str
     list: bool
+    jobs: int | None
+
+
+def _positive_int(value: str) -> int:
+    if not value.isdigit() or int(value) < 1:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return int(value)
 
 
 def parse_args() -> argparse.Namespace:
@@ -112,6 +123,11 @@ def parse_args() -> argparse.Namespace:
         "--cache",
         choices=["false", "local", "dev"],
         help="指定缓存后端类型，false 表示禁用缓存",
+    )
+    _ = parser.add_argument(
+        "--jobs",
+        type=_positive_int,
+        help="依赖图中并发执行远程缓存查找、下载和上传的数量（默认 8）",
     )
     _ = parser.add_argument(
         "--log-level",
@@ -171,6 +187,8 @@ def main():
     # 读取配置
     config = Config()
     config.cache = args.cache or config.cache
+    if args.jobs is not None:
+        config.jobs = args.jobs
     config.setup_runtime()
 
     log_level = args.log_level or config.log_level.value

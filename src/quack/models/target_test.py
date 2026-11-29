@@ -1,3 +1,5 @@
+import threading
+import time
 from typing import ClassVar, cast
 from unittest import mock
 
@@ -255,3 +257,222 @@ class TestTarget:
         assert len(mock_test_spec.targets["quack:test"].dependencies) == 2
         assert mock_test_spec.targets["quack:test"].dependencies[0].type == "source"
         assert mock_test_spec.targets["quack:test"].dependencies[1].type == "command"
+
+
+def build_diamond_spec(tmp_path, monkeypatch, *, failing: str | None = None):
+    from quack.spec import Spec
+
+    # Target dependencies resolve through the process-wide spec, which the autouse fixture already claimed.
+    monkeypatch.setattr(Spec, "_INSTANCE", None)
+
+    log = tmp_path / "builds.log"
+
+    def target(name: str, deps: list[str]) -> dict:
+        exit_code = "exit 1" if name == failing else "true"
+        return {
+            "name": f"diamond:{name}",
+            "description": name,
+            "dependencies": [{"type": "target", "name": f"diamond:{dep}"} for dep in deps],
+            "outputs": {"paths": []},
+            "operations": {
+                "build": {"command": f"echo start-{name} >> {log}; sleep 0.2; echo end-{name} >> {log}; {exit_code}"}
+            },
+        }
+
+    spec = Spec.model_validate(
+        {
+            "app_name": "quack_test",
+            "cwd": str(tmp_path),
+            "path": str(tmp_path / "quack.yaml"),
+            "targets": [
+                target("shared", []),
+                target("left", ["shared"]),
+                target("right", ["shared"]),
+                target("top", ["left", "right"]),
+            ],
+            "scripts": [],
+            "global_dependencies": [],
+        }
+    )
+    spec.post_process()
+    for item in spec.targets.values():
+        item._checksum_value = item.name
+    return spec, log
+
+
+class TestParallelDependencies:
+    def test_shared_dependency_builds_once_and_builds_never_overlap(self, tmp_path, monkeypatch):
+        spec, log = build_diamond_spec(tmp_path, monkeypatch)
+        cache_backend = reset_recording_cache_backend()
+
+        spec.targets["diamond:top"].execute(Config.model_construct(), spec.app_name, cache_backend)
+
+        events = log.read_text().split()
+        assert events.count("start-shared") == 1
+        # The build lock serializes commands: every start is immediately followed by its own end.
+        assert all(events[i + 1] == "end-" + events[i].removeprefix("start-") for i in range(0, len(events), 2))
+        assert events[-2:] == ["start-top", "end-top"]
+
+    def test_dependency_failure_reaches_the_dependent(self, tmp_path, monkeypatch):
+        from subprocess import CalledProcessError
+
+        spec, log = build_diamond_spec(tmp_path, monkeypatch, failing="left")
+        cache_backend = reset_recording_cache_backend()
+
+        with pytest.raises(CalledProcessError):
+            spec.targets["diamond:top"].execute(Config.model_construct(), spec.app_name, cache_backend)
+        assert "start-top" not in log.read_text().split()
+
+
+class ConcurrencyRecordingBackend:
+    """Cache backend whose lookups and loads take time, recording how many overlap."""
+
+    NAME: ClassVar[str] = "concurrency"
+    misses: ClassVar[set[str]] = set()
+    active: ClassVar[int] = 0
+    peak: ClassVar[int] = 0
+    lock: ClassVar[threading.Lock] = threading.Lock()
+
+    def __init__(self, _config: Config, _app_name: str) -> None:
+        pass
+
+    @classmethod
+    def reset(cls, misses: set[str]) -> type[TargetCacheBackendType]:
+        cls.misses, cls.active, cls.peak = misses, 0, 0
+        return cast(type[TargetCacheBackendType], cls)
+
+    @classmethod
+    def _io(cls) -> None:
+        with cls.lock:
+            cls.active += 1
+            cls.peak = max(cls.peak, cls.active)
+        time.sleep(0.1)
+        with cls.lock:
+            cls.active -= 1
+
+    def exists(self, target: Target) -> bool:
+        type(self)._io()
+        return target.name not in type(self).misses
+
+    def load(self, _target: Target) -> None:
+        type(self)._io()
+
+    def save(self, _target: Target) -> None:
+        pass
+
+
+def build_fan_spec(tmp_path, monkeypatch, *, leaves: int, outputs=None):
+    from quack.spec import Spec
+
+    monkeypatch.setattr(Spec, "_INSTANCE", None)
+    log = tmp_path / "builds.log"
+    names = [f"leaf{index}" for index in range(leaves)]
+
+    def target(name: str, deps: list[str]) -> dict:
+        return {
+            "name": f"fan:{name}",
+            "description": name,
+            "dependencies": [{"type": "target", "name": f"fan:{dep}"} for dep in deps],
+            "outputs": {"paths": (outputs or {}).get(name, [])},
+            "operations": {"build": {"command": f"echo start-{name} >> {log}; sleep 0.3; echo end-{name} >> {log}"}},
+        }
+
+    spec = Spec.model_validate(
+        {
+            "app_name": "quack_test",
+            "cwd": str(tmp_path),
+            "path": str(tmp_path / "quack.yaml"),
+            "targets": [target(name, []) for name in names] + [target("top", names)],
+            "scripts": [],
+            "global_dependencies": [],
+        }
+    )
+    spec.post_process()
+    for item in spec.targets.values():
+        item._checksum_value = item.name
+    return spec, log
+
+
+class TestConcurrencyLimits:
+    def test_cache_io_runs_concurrently_within_the_job_budget(self, tmp_path, monkeypatch):
+        spec, _ = build_fan_spec(tmp_path, monkeypatch, leaves=6)
+        backend = ConcurrencyRecordingBackend.reset({"fan:top"})
+
+        spec.targets["fan:top"].execute(Config.model_construct(jobs=2), spec.app_name, backend)
+
+        assert ConcurrencyRecordingBackend.peak == 2
+
+    def test_cache_restores_never_overlap_builds(self, tmp_path, monkeypatch):
+        """A restore writes into the workspace, so it waits for any running build, as sequential execution did."""
+        from quack.services.workspace import WORKSPACE_WRITE_LOCK
+
+        spec, _ = build_fan_spec(tmp_path, monkeypatch, leaves=3)
+        build_log = tmp_path / "timed-builds.log"
+        # leaf0 builds for 0.5s while leaf1 and leaf2 restore from the cache.
+        leaf0 = spec.targets["fan:leaf0"]
+        leaf0.operations.build.command = (
+            f'python3 -c "import time; print(time.time())" >> {build_log}; sleep 0.5; '
+            f'python3 -c "import time; print(time.time())" >> {build_log}'
+        )
+        backend = ConcurrencyRecordingBackend.reset({"fan:top", "fan:leaf0"})
+        restore_times = []
+
+        def load(_self, _target):
+            # Arrive while leaf0 is building, then extract under the workspace lock as the real local backend does.
+            time.sleep(0.25)
+            with WORKSPACE_WRITE_LOCK:
+                restore_times.append(time.time())
+
+        monkeypatch.setattr(ConcurrencyRecordingBackend, "load", load)
+        spec.targets["fan:top"].execute(Config.model_construct(jobs=8), spec.app_name, backend)
+
+        build_start, build_end = map(float, build_log.read_text().split())
+        assert len(restore_times) == 2
+        assert all(not build_start < moment < build_end for moment in restore_times)
+
+
+class TestFailFast:
+    def test_a_failure_stops_siblings_from_starting_new_builds(self, tmp_path, monkeypatch):
+        from subprocess import CalledProcessError
+
+        from quack.spec import Spec
+
+        monkeypatch.setattr(Spec, "_INSTANCE", None)
+        log = tmp_path / "builds.log"
+
+        def target(name, deps, command):
+            return {
+                "name": f"x:{name}",
+                "description": name,
+                "dependencies": [{"type": "target", "name": f"x:{dep}"} for dep in deps],
+                "outputs": {"paths": []},
+                "operations": {"build": {"command": f"echo {name} >> {log}; {command}"}},
+            }
+
+        spec = Spec.model_validate(
+            {
+                "app_name": "t",
+                "cwd": str(tmp_path),
+                "path": str(tmp_path / "quack.yaml"),
+                "targets": [
+                    target("fail", [], "exit 3"),
+                    target("b", [], "sleep 0.2"),
+                    target("c", [], "sleep 0.2"),
+                    target("d", ["c"], "sleep 0.2"),
+                    target("top", ["fail", "b", "d"], "true"),
+                ],
+                "scripts": [],
+                "global_dependencies": [],
+            }
+        )
+        spec.post_process()
+        for item in spec.targets.values():
+            item._checksum_value = item.name
+
+        with pytest.raises(CalledProcessError):
+            spec.targets["x:top"].execute(Config.model_construct(jobs=8), "t", reset_recording_cache_backend())
+
+        builds = log.read_text().split()
+        # Builds run one at a time; once "fail" fails, nothing else starts and "top" never builds.
+        assert builds[-1] == "fail"
+        assert "top" not in builds

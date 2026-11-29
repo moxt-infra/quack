@@ -48,9 +48,9 @@ class Command(BaseModel):
         if args:
             command = " ".join((command, *args))
 
-        logger.info(f"正在执行命令 `{command}`...")
-        try:
-            CommandManager.get().register(self)
+        def spawn() -> subprocess.Popen[bytes]:
+            logger.info(f"正在执行命令 `{command}`...")
+            # Assigned inside the manager's lock so terminate_all always sees the process it snapshots.
             self._process = subprocess.Popen(
                 command,
                 cwd=self.cwd,
@@ -58,7 +58,10 @@ class Command(BaseModel):
                 shell=True,
                 start_new_session=True,
             )
-            returncode = self._process.wait()
+            return self._process
+
+        try:
+            returncode = CommandManager.get().start(self, spawn).wait()
             if returncode != 0:
                 raise subprocess.CalledProcessError(returncode, command)
         finally:

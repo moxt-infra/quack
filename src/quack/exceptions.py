@@ -24,3 +24,7 @@ class CloudStorageTransientError(CloudStorageError):
 
 class CacheSecurityError(Exception):
     pass
+
+
+class CommandTerminatedError(Exception):
+    """Quack is shutting down after a signal, so no further command may start."""
