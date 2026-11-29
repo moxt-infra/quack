@@ -10,7 +10,7 @@ from loguru import logger
 from quack.cache import TargetCacheBackendType, TargetCacheBackendTypeCloud
 from quack.config import CacheAccess, Config
 from quack.exceptions import CacheSecurityError, ConfigError
-from quack.models.target import TargetExecutionMode
+from quack.models.target import TargetExecutionMode, run_concurrently
 from quack.spec import Spec
 from quack.utils.ci_environment import CIEnvironment
 from quack.utils.metadata import Metadata
@@ -31,6 +31,21 @@ def execute_script(spec: Spec, name: str, arguments: list[str]) -> None:
 
 
 def execute_target(
+    spec: Spec,
+    app_name: str,
+    name: str,
+    cache_backend: type[TargetCacheBackendType],
+    mode: TargetExecutionMode,
+    config: Config,
+) -> None:
+    # Runs on a worker thread like its dependencies, so the main thread only waits and handles signals, and shutdown
+    # drains every workspace write, including the requested target's own restore or build.
+    errors = run_concurrently([lambda: _execute_target(spec, app_name, name, cache_backend, mode, config)])
+    if errors:
+        raise errors[0]
+
+
+def _execute_target(
     spec: Spec,
     app_name: str,
     name: str,

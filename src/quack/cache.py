@@ -27,7 +27,7 @@ from quack.exceptions import (
     ConfigError,
 )
 from quack.models.target import Target
-from quack.services.workspace import WORKSPACE_WRITE_LOCK
+from quack.services.workspace import WORKSPACE
 from quack.utils.archiver import Archiver
 from quack.utils.ci_environment import CIEnvironment
 from quack.utils.cloud import CloudClient
@@ -98,7 +98,7 @@ class TargetCacheBackendTypeLocal:
         size = os.path.getsize(archive_path)
         logger.info(f"正在从本地加载 Target {target.name} 的缓存（大小：{format_size(size)}）...")
         try:
-            with WORKSPACE_WRITE_LOCK:
+            with WORKSPACE.write():
                 Archiver.extract(
                     archive_path,
                     outputs=target.outputs.paths,
@@ -117,8 +117,8 @@ class TargetCacheBackendTypeLocal:
         archive_path = self.get_archive_path(target)
         logger.debug(f"正在保存缓存到本地路径 {archive_path}...")
 
-        # Reading outputs under the write lock keeps a concurrent restore's temporary files out of the archive.
-        with WORKSPACE_WRITE_LOCK:
+        # Reading outputs while no write runs keeps a concurrent restore's temporary files out of the archive.
+        with WORKSPACE.read():
             Archiver.archive(target.outputs.paths, archive_path)
         size = os.path.getsize(archive_path)
         logger.info(f"已生成 Target {target.name} 的缓存（大小：{format_size(size)}）")
@@ -203,7 +203,7 @@ class TargetCacheBackendTypeCloud:
         if self._cloud_client is None:
             if self._config.cache_access == CacheAccess.NONE:
                 raise ConfigError("Remote cache access is disabled")
-            self._cloud_client = CloudClient.shared(self._config.cloud, self._config.cache_limits)
+            self._cloud_client = CloudClient.shared(self._config.cloud, self._config.cache_limits, self._config.jobs)
         return self._cloud_client
 
     def get_cache_path(self, target: Target) -> str:
@@ -253,12 +253,13 @@ class TargetCacheBackendTypeCloud:
         with TemporaryDirectory() as staging:
             archive = str(Path(staging) / "archive.tar.zst")
             self.cloud_client.download(self._commit_archive_path(index), archive)
-            Archiver.extract(
-                archive,
-                outputs=target.outputs.paths,
-                expected_checksum=index.file_checksum,
-                limits=self._config.cache_limits,
-            )
+            with WORKSPACE.write():
+                Archiver.extract(
+                    archive,
+                    outputs=target.outputs.paths,
+                    expected_checksum=index.file_checksum,
+                    limits=self._config.cache_limits,
+                )
 
     def exists(self, target: Target) -> bool:
         result = self.cloud_client.read_with_modified_time(self.get_metadata_path(target))

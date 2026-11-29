@@ -17,9 +17,10 @@ class CommandManager:
     """命令管理器，用于跟踪和管理所有活跃的命令
 
     Commands start on worker threads, while termination runs inside a signal handler on the main thread. A signal
-    handler may interrupt the main thread while it holds any lock, so the termination path never takes a lock or
-    logs. Instead `start` re-checks the terminating flag after registering, closing the window in which termination
-    could snapshot the command list before a new command joins it.
+    handler may interrupt the main thread while it holds any lock, so `request_termination` never takes a lock or
+    logs; `start` re-checks the terminating flag after registering, so a command that registers after that snapshot
+    stops itself. A worker may still be inside `spawn` when the signal arrives, so once the signal's `SystemExit` has
+    unwound, the main thread calls `terminate_all`, which takes the lock and therefore also reaches that command.
     """
 
     _active_commands: list[Command]
@@ -57,11 +58,19 @@ class CommandManager:
             raise CommandTerminatedError("Quack is terminating; the command was not started")
         on_main_thread = threading.current_thread() is threading.main_thread()
         with self._lock:
+            # Checked under the lock so a command either starts before terminate_all's snapshot or not at all.
+            if self._terminating:
+                raise CommandTerminatedError("Quack is terminating; the command was not started")
             if on_main_thread:
                 self._main_thread_spawning = True
             try:
                 process = spawn()
                 self._active_commands.append(command)
+            except BaseException:
+                if on_main_thread and self._pending_exit_code is not None:
+                    # A signal deferred its exit while this spawn failed; exit as the signal asked.
+                    raise SystemExit(self._pending_exit_code) from None
+                raise
             finally:
                 if on_main_thread:
                     self._main_thread_spawning = False
@@ -81,16 +90,23 @@ class CommandManager:
     def unregister(self, command: Command) -> None:
         """取消注册一个命令"""
         with self._lock:
-            if command in self._active_commands:
+            # Once terminating, keep the command: its shell may have exited while children that ignore SIGTERM still
+            # run, and terminate_all hands it to shutdown, which waits for and kills the whole process group.
+            if not self._terminating and command in self._active_commands:
                 self._active_commands.remove(command)
 
     def request_termination(self, exit_code: int) -> None:
-        """Signal-handler entry point: stop every command and exit, without taking locks or logging."""
+        """Signal-handler entry point: stop every command and exit, without taking locks or logging.
+
+        The first signal asks commands to stop (SIGTERM); a second one, as from pressing Ctrl+C twice, force-stops
+        them (SIGKILL) before exiting at once.
+        """
+        force = self._terminating
         self._terminating = True
         # Copying a list is atomic under the GIL, so no lock is needed for the snapshot.
         for command in self._active_commands[:]:
             try:
-                command.terminate()
+                command.kill() if force else command.terminate()
             except Exception as error:
                 os.write(2, f"终止命令时出错: {error}\n".encode())
         if self._main_thread_spawning:
@@ -98,8 +114,12 @@ class CommandManager:
             return
         raise SystemExit(exit_code)
 
-    def terminate_all(self) -> None:
-        """终止所有活跃的命令"""
+    def terminate_all(self) -> list[Command]:
+        """Refuse new commands, send SIGTERM to every active one and return them.
+
+        Waits for a command another thread is spawning, so it must not run inside a signal handler. The commands stay
+        registered, so a second signal during shutdown can still force-stop them.
+        """
         self._terminating = True
         with self._lock:
             commands = self._active_commands[:]
@@ -108,5 +128,4 @@ class CommandManager:
                 cmd.terminate()
             except Exception as e:
                 logger.error(f"终止命令时出错: {e}")
-            finally:
-                self.unregister(cmd)
+        return commands

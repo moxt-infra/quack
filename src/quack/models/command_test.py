@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import os
+import signal
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -103,20 +104,14 @@ class TestCommand:
         assert exc_info.value.returncode == 1
 
     @patch("os.killpg")
-    @patch("os.getpgid")
-    def test_command_terminate(self, mock_getpgid, mock_killpg):
-        # 模拟进程
-        mock_process = MagicMock()
-        mock_process.pid = 12345
-        mock_getpgid.return_value = 12345
-
+    def test_command_terminate_and_kill_signal_the_recorded_group(self, mock_killpg):
         command = Command(command="sleep 100", base_path=Path("/base"))
-        command._process = mock_process
+        # Recorded at spawn, so the group is still reachable after its shell has exited and been reaped.
+        command._process_group = 12345
         command.terminate()
+        command.kill()
 
-        # 验证进程组终止
-        mock_getpgid.assert_called_once_with(12345)
-        mock_killpg.assert_called_once_with(12345, 15)
+        assert mock_killpg.call_args_list == [((12345, signal.SIGTERM),), ((12345, signal.SIGKILL),)]
 
     @patch("os.killpg")
     def test_command_terminate_no_process(self, mock_killpg):
@@ -132,4 +127,6 @@ class TestCommand:
 
         command = Command(command="echo test", base_path=Path("/base"))
         command._process = mock_process
+        command._process_group = 12345
         command.terminate()  # 不应该抛出异常
+        mock_killpg.assert_called_once()

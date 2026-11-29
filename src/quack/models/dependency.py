@@ -14,6 +14,7 @@ from typing import Annotated, Literal
 from loguru import logger
 from pydantic import Field, field_validator
 
+from quack.consts import NESTING_DEPTH_VARIABLE
 from quack.models.base import BaseModel
 from quack.models.command import Command
 from quack.utils.checksummer import generate_sha256sum
@@ -153,6 +154,8 @@ class DependencyTypeVariable(BaseModel):
 
         matched_variables = []
         for k, v in os.environ.items():
+            if k == NESTING_DEPTH_VARIABLE:
+                continue
             matched = False
             for p in name_patterns:
                 if p.match(k):

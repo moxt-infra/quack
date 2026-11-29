@@ -404,7 +404,7 @@ class TestConcurrencyLimits:
 
     def test_cache_restores_never_overlap_builds(self, tmp_path, monkeypatch):
         """A restore writes into the workspace, so it waits for any running build, as sequential execution did."""
-        from quack.services.workspace import WORKSPACE_WRITE_LOCK
+        from quack.services.workspace import WORKSPACE
 
         spec, _ = build_fan_spec(tmp_path, monkeypatch, leaves=3)
         build_log = tmp_path / "timed-builds.log"
@@ -420,7 +420,7 @@ class TestConcurrencyLimits:
         def load(_self, _target):
             # Arrive while leaf0 is building, then extract under the workspace lock as the real local backend does.
             time.sleep(0.25)
-            with WORKSPACE_WRITE_LOCK:
+            with WORKSPACE.write():
                 restore_times.append(time.time())
 
         monkeypatch.setattr(ConcurrencyRecordingBackend, "load", load)

@@ -3,6 +3,8 @@
 import unittest
 from unittest.mock import Mock, patch
 
+import pytest
+
 from quack.models.command import Command
 from quack.services.command_manager import CommandManager
 
@@ -53,7 +55,8 @@ class CommandManagerTest(unittest.TestCase):
         self.manager.terminate_all()
         for cmd in commands:
             cmd.terminate.assert_called_once()
-        self.assertEqual(len(self.manager._active_commands), 0)
+        # Commands stay registered so a second signal can still force-stop them.
+        self.assertEqual(self.manager._active_commands, commands)
 
     def test_terminate_all_with_errors(self):
         """测试终止命令时出现错误的情况"""
@@ -77,8 +80,8 @@ class CommandManagerTest(unittest.TestCase):
         normal_cmd.terminate.assert_called_once()
         error_cmd.terminate.assert_called_once()
 
-        # 验证所有命令都被取消注册
-        self.assertEqual(len(self.manager._active_commands), 0)
+        # 命令保持登记，第二次信号仍可强制结束它们
+        self.assertEqual(len(self.manager._active_commands), 2)
 
 
 if __name__ == "__main__":
@@ -136,4 +139,33 @@ def test_commands_are_refused_once_termination_begins():
         manager.start(Mock(spec=Command), spawn)
     spawn.assert_not_called()
     assert manager.terminating
+    CommandManager._instance = None
+
+
+def test_commands_stay_registered_once_terminating_so_shutdown_can_reap_their_groups():
+    CommandManager._instance = None
+    manager = CommandManager.get()
+    command = Mock(spec=Command)
+    manager.register(command)
+
+    manager._terminating = True
+    manager.unregister(command)
+
+    assert manager.terminate_all() == [command]
+    command.terminate.assert_called_once()
+    CommandManager._instance = None
+
+
+def test_a_second_termination_request_force_stops_commands():
+    CommandManager._instance = None
+    manager = CommandManager.get()
+    command = Mock(spec=Command)
+    manager.register(command)
+
+    for _ in range(2):
+        with pytest.raises(SystemExit):
+            manager.request_termination(130)
+
+    command.terminate.assert_called_once()
+    command.kill.assert_called_once()
     CommandManager._instance = None

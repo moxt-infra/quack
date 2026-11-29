@@ -11,8 +11,10 @@ from datetime import datetime
 from typing import ClassVar, NoReturn
 
 from boto3.exceptions import Boto3Error
+from boto3.s3.transfer import TransferConfig
 from boto3.session import Session
 from botocore.config import Config as BotocoreConfig
+from botocore.endpoint import MAX_POOL_CONNECTIONS
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
@@ -112,6 +114,10 @@ def _raise_cloud_storage_error(message: str, path: str, error: Exception) -> NoR
     raise exception_class(f"{message}：{path}", str(error), code=code or None) from error
 
 
+# Each upload_file call may use this many connections for a multipart upload.
+_TRANSFER_CONCURRENCY = TransferConfig().max_concurrency
+
+
 class CloudClient:
     """统一的云存储客户端（支持 OSS 和 S3，使用 boto3）"""
 
@@ -119,20 +125,25 @@ class CloudClient:
     _shared_lock: ClassVar[threading.Lock] = threading.Lock()
 
     @classmethod
-    def shared(cls, config: CloudConfig, limits: CacheLimits) -> "CloudClient":
-        """One thread-safe client per configuration, so concurrent targets reuse its connection pool."""
-        key = config.model_dump_json() + limits.model_dump_json()
+    def shared(cls, config: CloudConfig, limits: CacheLimits, concurrency: int) -> "CloudClient":
+        """One thread-safe client per configuration, so concurrent targets reuse its connection pool.
+
+        `concurrency` is the number of targets that may use the client at once; the pool is sized for all of them.
+        """
+        key = config.model_dump_json() + limits.model_dump_json() + str(concurrency)
         with cls._shared_lock:
             client = cls._shared.get(key)
             if client is None:
-                client = cls(config, limits)
+                client = cls(config, limits, concurrency)
                 cls._shared[key] = client
             return client
 
-    def __init__(self, config: CloudConfig, limits: CacheLimits):
+    def __init__(self, config: CloudConfig, limits: CacheLimits, concurrency: int = 1):
         self._prefix = config.prefix
         self._limits = limits
         transport_config = BotocoreConfig(
+            # Room for every concurrent multipart upload, so connections are reused rather than opened and discarded.
+            max_pool_connections=max(MAX_POOL_CONNECTIONS, concurrency * _TRANSFER_CONCURRENCY),
             ignore_configured_endpoint_urls=True,
             connect_timeout=10,
             read_timeout=30,

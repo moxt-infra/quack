@@ -20,6 +20,7 @@ from quack.cli import execute_script, execute_target
 from quack.config import Config, LogLevel
 from quack.models.target import TargetExecutionMode
 from quack.services.command_manager import CommandManager
+from quack.services.shutdown import export_nesting_depth, shutdown_after_signal
 from quack.spec import Spec
 from quack.utils.ci_environment import CIEnvironment
 
@@ -175,7 +176,20 @@ def get_spec_path(cwd: Path) -> Path:
         sys.exit(1)
 
 
-def main():
+def main() -> None:
+    try:
+        _main()
+    finally:
+        if _interrupted_by_signal:
+            # The signal handler only raised SystemExit; stop the remaining work now that it may take locks.
+            try:
+                shutdown_after_signal()
+            except Exception as error:
+                # Keep the signal's exit code rather than replacing it with this error.
+                os.write(2, f"退出清理时出错: {error!r}\n".encode())
+
+
+def _main() -> None:
     args = cast(QuackArgs, parse_args())
 
     cwd = Path(args.directory).expanduser().resolve() if args.directory else Path(os.getcwd())
@@ -190,6 +204,7 @@ def main():
     if args.jobs is not None:
         config.jobs = args.jobs
     config.setup_runtime()
+    export_nesting_depth()
 
     log_level = args.log_level or config.log_level.value
     _ = logger.remove()

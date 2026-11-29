@@ -4,6 +4,7 @@ from unittest import mock
 import pytest
 from pydantic import ValidationError
 
+from quack.consts import NESTING_DEPTH_VARIABLE
 from quack.models.dependency import (
     DependencyTypeCommand,
     DependencyTypeSource,
@@ -190,3 +191,15 @@ class TestDependencyTypeVariable:
         monkeypatch.setenv("QUACK_MOCK_LOG_LEVEL", "INFO")
         result = [("QUACK_MOCK_CI_ENVIRONMENT", "testing"), ("QUACK_MOCK_DEBUG", "1")]
         assert mock_dependency.checksum_value == hashlib.sha256(repr(result).encode("utf-8")).hexdigest()
+
+
+def test_nesting_depth_never_reaches_a_cache_key(monkeypatch):
+    """How deeply Quack is nested says nothing about what is built, so a broad pattern must not pick it up."""
+    dependency = DependencyTypeVariable(type="variable", names=["^QUACK_.*$"])
+    monkeypatch.setenv("QUACK_EXAMPLE", "kept")
+    monkeypatch.setenv(NESTING_DEPTH_VARIABLE, "2")
+
+    names = [name for name, _ in dependency.get_matched_variables()]
+
+    assert "QUACK_EXAMPLE" in names
+    assert NESTING_DEPTH_VARIABLE not in names
