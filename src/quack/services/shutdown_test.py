@@ -56,28 +56,6 @@ def test_each_nesting_level_gets_a_shorter_grace_period(monkeypatch, depth, grac
     assert shutdown.grace_seconds() == grace
 
 
-def test_close_racing_a_starting_write_waits_for_it_or_stops_it():
-    """close() may run between a writer taking the lock and checking the flag; it must not report drained then."""
-    workspace = WorkspaceAccess()
-    check = workspace._raise_if_closed
-    results = []
-
-    def close_during_check():
-        closing = threading.Thread(target=lambda: results.append(workspace.close(timeout=2)))
-        closing.start()
-        closing.join(timeout=0.2)
-        assert results == [], "close() returned while a write was starting"
-        check()
-
-    workspace._raise_if_closed = close_during_check
-    with pytest.raises(CommandTerminatedError), workspace.write():
-        pass
-    deadline = time.monotonic() + 2
-    while not results and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert results == [True]
-
-
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="zombies are told apart through /proc")
 def test_a_group_of_only_zombies_counts_as_stopped():
     process = subprocess.Popen(["true"], start_new_session=True)

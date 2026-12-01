@@ -44,13 +44,15 @@ class TargetRun:
     """State shared by one top-level execution across its dependency graph.
 
     Remote cache lookups, downloads and uploads share the `jobs` budget. A slot is held only around those calls,
-    never while waiting for dependencies, so nested waits cannot deadlock. Workspace writes (builds and cache
-    restores) take the process-wide workspace lock and run one at a time. A target shared by several dependents
-    executes once; once any target fails, the others start no further work, matching sequential execution.
+    never while waiting for dependencies, so nested waits cannot deadlock. Cache restores and the builds of exclusive
+    targets take the workspace alone; builds of non-exclusive targets share it, up to `jobs` at a time. A target
+    shared by several dependents executes once; once any target fails, the others start no further work, matching
+    sequential execution.
     """
 
     def __init__(self, jobs: int) -> None:
         self._io_slots = threading.BoundedSemaphore(jobs)
+        self._build_slots = threading.BoundedSemaphore(jobs)
         self._executions: dict[str, Future[None]] = {}
         self._lock = threading.Lock()
         self._failed = threading.Event()
@@ -86,10 +88,16 @@ class TargetRun:
                 yield
 
     @contextmanager
-    def workspace_write(self, timings: dict[str, float], phase: str) -> Iterator[None]:
-        with WORKSPACE.write():
+    def build(self, target: Target, timings: dict[str, float]) -> Iterator[None]:
+        if target.exclusive:
+            with WORKSPACE.write():
+                self.raise_if_stopped()
+                with _timed(timings, "构建"):
+                    yield
+            return
+        with self._build_slots, WORKSPACE.shared_write():
             self.raise_if_stopped()
-            with _timed(timings, phase):
+            with _timed(timings, "构建"):
                 yield
 
 
@@ -148,6 +156,9 @@ class Target(BaseModel):
     dependencies: list[Dependency] = Field(default_factory=list)
     outputs: TargetOutputs
     operations: TargetOperations
+    # False declares that the build writes only the declared outputs and caches no other target uses, so it may run
+    # together with other non-exclusive builds. Cache restores and exclusive builds still run alone.
+    exclusive: bool = True
 
     _checksum_value: str | None = None
     expected_archive_checksum: str | None = None
@@ -178,6 +189,13 @@ class Target(BaseModel):
         for dep in self.dependencies:
             logger.debug(f"- {dep.display_name}: {dep.checksum_value}")
         return hashlib.sha256(repr(hash_tuple).encode("utf-8")).hexdigest()
+
+    def _build(self) -> None:
+        if self.exclusive:
+            self.operations.build.execute()
+        else:
+            # Runs alongside other builds, so its output is labeled to stay readable.
+            self.operations.build.execute_labeled(self.name)
 
     def prepare_deps(
         self, config: Config, app_name: str, cache_backend: type[TargetCacheBackendType], run: TargetRun
@@ -251,8 +269,8 @@ class Target(BaseModel):
                 if not cache_exists:
                     logger.info(f"未找到对应的缓存，开始重新生成缓存：{self.operations.build.command}")
                     self.prepare_deps(config, app_name, cache_backend, run)
-                    with run.workspace_write(timings, "构建"):
-                        self.operations.build.execute()
+                    with run.build(self, timings):
+                        self._build()
 
                 if cache_exists:
                     logger.info(f"找到 Target {self.name} 的缓存，直接从缓存加载...")
@@ -262,8 +280,8 @@ class Target(BaseModel):
                     except (CloudStorageTransientError, CacheCorruptionError) as e:
                         logger.warning(f"缓存加载失败，将重新生成 Target {self.name}：{e}")
                         self.prepare_deps(config, app_name, cache_backend, run)
-                        with run.workspace_write(timings, "构建"):
-                            self.operations.build.execute()
+                        with run.build(self, timings):
+                            self._build()
                         cache_exists = False
 
                 if not cache_exists:

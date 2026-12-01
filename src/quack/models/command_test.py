@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 
+import contextlib
 import os
+import re
 import signal
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -74,6 +79,8 @@ class TestCommand:
             cwd=command.cwd,
             env=expected_env,
             start_new_session=True,
+            stdout=None,
+            stderr=None,
         )
         assert command._process == mock_process
 
@@ -88,6 +95,8 @@ class TestCommand:
             cwd=Path("/base") / "tmp",
             env=expected_env,
             start_new_session=True,
+            stdout=None,
+            stderr=None,
         )
 
     @patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=True)
@@ -130,3 +139,111 @@ class TestCommand:
         command._process_group = 12345
         command.terminate()  # 不应该抛出异常
         mock_killpg.assert_called_once()
+
+
+class TestLabeledOutput:
+    """Commands that run alongside others prefix every output line so concurrent output stays readable."""
+
+    def test_every_line_of_stdout_and_stderr_is_labeled(self, capsysbinary):
+        Command(command="echo one; echo two >&2; printf 'three'").execute_labeled("pkg:lint")
+
+        out = capsysbinary.readouterr().out.decode().splitlines()
+        assert out == ["[pkg:lint] one", "[pkg:lint] two", "[pkg:lint] three"]
+
+    def test_output_written_right_before_exit_is_kept(self, capsysbinary):
+        Command(command="sleep 0.3; printf 'last line'").execute_labeled("late")
+
+        assert capsysbinary.readouterr().out.decode() == "[late] last line\n"
+
+    def test_a_background_child_holding_the_output_does_not_block_the_command(self, capsysbinary, tmp_path):
+        pid_file = tmp_path / "child.pid"
+        command = Command(command=f"sleep 30 & echo $! > {pid_file}; echo started")
+        try:
+            started = time.monotonic()
+            command.execute_labeled("bg")
+            assert time.monotonic() - started < 5
+            assert capsysbinary.readouterr().out.decode() == "[bg] started\n"
+        finally:
+            with contextlib.suppress(ProcessLookupError, FileNotFoundError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+    def test_a_failing_labeled_command_raises(self, capsysbinary):
+        with pytest.raises(subprocess.CalledProcessError):
+            Command(command="echo failing; exit 3").execute_labeled("bad")
+
+        assert capsysbinary.readouterr().out.decode() == "[bad] failing\n"
+
+    def test_concurrent_labeled_lines_are_never_split(self, capsysbinary):
+        script = "for i in $(seq 1 200); do echo line-$i-abcdefghijklmnopqrstuvwxyz; done"
+        threads = [
+            threading.Thread(target=Command(command=script).execute_labeled, args=(f"t{index}",)) for index in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        lines = capsysbinary.readouterr().out.decode().splitlines()
+        assert len(lines) == 800
+        assert all(re.fullmatch(r"\[t\d\] line-\d+-abcdefghijklmnopqrstuvwxyz", line) for line in lines)
+
+    def test_a_broken_output_does_not_change_the_build(self, monkeypatch, tmp_path):
+        class Broken:
+            def write(self, _data: bytes) -> int:
+                raise BrokenPipeError
+
+            def flush(self) -> None:
+                raise BrokenPipeError
+
+        class BrokenStdout:
+            buffer = Broken()
+
+        monkeypatch.setattr(sys, "stdout", BrokenStdout())
+        marker = tmp_path / "done"
+        Command(command=f"echo first; seq 1 100000; touch {marker}").execute_labeled("broken")
+
+        assert marker.exists()
+
+    def test_a_relay_failure_stops_the_build(self, monkeypatch):
+        from quack.models import command as command_module
+
+        def fail(_self) -> None:
+            raise RuntimeError("relay failed")
+
+        monkeypatch.setattr(command_module._LabeledRelay, "run", fail)
+        command = Command(command="sleep 30")
+        with pytest.raises(RuntimeError, match="relay failed"):
+            command.execute_labeled("x")
+
+        assert command._process is not None and command._process.poll() is not None
+
+    def test_output_without_newlines_is_written_in_bounded_pieces(self, capsysbinary):
+        Command(command="head -c 200000 /dev/zero | tr '\\\\0' 'a'").execute_labeled("big")
+
+        lines = capsysbinary.readouterr().out.split(b"\n")[:-1]
+        assert all(line.startswith(b"[big] ") for line in lines)
+        assert sum(len(line) - len(b"[big] ") for line in lines) == 200000
+        assert max(len(line) for line in lines) <= len(b"[big] ") + 64 * 1024 + 65536
+
+    @pytest.mark.parametrize("on_term", ["trap '' TERM", "trap 'seq 1 100000; exit 1' TERM"])
+    def test_a_relay_failure_stops_a_build_that_resists_termination(self, monkeypatch, on_term):
+        from quack.models import command as command_module
+        from quack.services import shutdown
+
+        def fail(_self) -> None:
+            raise RuntimeError("relay failed")
+
+        monkeypatch.setattr(command_module._LabeledRelay, "run", fail)
+        monkeypatch.setattr(shutdown, "grace_seconds", lambda: 0.5)
+        command = Command(command=f"{on_term}; while :; do sleep 0.05; done")
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="relay failed"):
+            command.execute_labeled("stubborn")
+
+        assert time.monotonic() - started < 5
+        assert command._process is not None and command._process.poll() is not None
+
+    def test_labeled_output_is_written_to_the_stdout_descriptor(self, capfdbinary):
+        Command(command="echo one; printf 'two'").execute_labeled("fd")
+
+        assert capfdbinary.readouterr().out.decode().splitlines() == ["[fd] one", "[fd] two"]

@@ -431,6 +431,99 @@ class TestConcurrencyLimits:
         assert all(not build_start < moment < build_end for moment in restore_times)
 
 
+def build_parallel_spec(tmp_path, monkeypatch, leaves: dict[str, str]):
+    """A top target over leaves whose builds log start/end events; `leaves` maps each leaf to its build body."""
+    from quack.spec import Spec
+
+    monkeypatch.setattr(Spec, "_INSTANCE", None)
+    log = tmp_path / "builds.log"
+
+    def leaf(name: str, body: str, exclusive: bool) -> dict:
+        return {
+            "name": f"par:{name}",
+            "description": name,
+            "exclusive": exclusive,
+            "outputs": {"paths": []},
+            "operations": {"build": {"command": f"echo start-{name} >> {log}; {body}; echo end-{name} >> {log}"}},
+        }
+
+    targets = [leaf(name, body, exclusive=not name.startswith("shared")) for name, body in leaves.items()]
+    targets.append(
+        {
+            "name": "par:top",
+            "description": "top",
+            "dependencies": [{"type": "target", "name": f"par:{name}"} for name in leaves],
+            "outputs": {"paths": []},
+            "operations": {"build": {"command": "true"}},
+        }
+    )
+    spec = Spec.model_validate(
+        {
+            "app_name": "quack_test",
+            "cwd": str(tmp_path),
+            "path": str(tmp_path / "quack.yaml"),
+            "targets": targets,
+            "scripts": [],
+            "global_dependencies": [],
+        }
+    )
+    spec.post_process()
+    for item in spec.targets.values():
+        item._checksum_value = item.name
+    return spec, log
+
+
+def barrier(directory, name: str, parties: int) -> str:
+    """Shell that waits until `parties` builds have arrived and fails after 10 seconds if they never run together."""
+    arrived = f"$(ls {directory} | grep -c arrived-)"
+    return (
+        f"touch {directory}/arrived-{name}; "
+        f"for i in $(seq 1 200); do [ {arrived} -ge {parties} ] && break; sleep 0.05; done; "
+        f"[ {arrived} -ge {parties} ]"
+    )
+
+
+def max_overlap(events: list[str]) -> int:
+    running = peak = 0
+    for event in events:
+        running += 1 if event.startswith("start-") else -1
+        peak = max(peak, running)
+    return peak
+
+
+class TestNonExclusiveBuilds:
+    def test_non_exclusive_builds_run_together(self, tmp_path, monkeypatch):
+        gate = tmp_path / "gate"
+        gate.mkdir()
+        leaves = {f"shared{index}": barrier(gate, f"shared{index}", 3) for index in range(3)}
+        spec, log = build_parallel_spec(tmp_path, monkeypatch, leaves)
+
+        spec.targets["par:top"].execute(Config.model_construct(jobs=8), spec.app_name, reset_recording_cache_backend())
+
+        assert max_overlap(log.read_text().split()) == 3
+
+    def test_non_exclusive_builds_stay_within_the_job_budget(self, tmp_path, monkeypatch):
+        gate = tmp_path / "gate"
+        gate.mkdir()
+        # The first two builds wait for each other; the budget keeps the others from joining them.
+        leaves = {f"shared{index}": barrier(gate, f"shared{index}", 2) for index in range(4)}
+        spec, log = build_parallel_spec(tmp_path, monkeypatch, leaves)
+
+        spec.targets["par:top"].execute(Config.model_construct(jobs=2), spec.app_name, reset_recording_cache_backend())
+
+        assert max_overlap(log.read_text().split()) == 2
+
+    def test_an_exclusive_build_runs_alone(self, tmp_path, monkeypatch):
+        leaves = {"shared0": "sleep 0.2", "shared1": "sleep 0.2", "exclusive": "sleep 0.2"}
+        spec, log = build_parallel_spec(tmp_path, monkeypatch, leaves)
+
+        spec.targets["par:top"].execute(Config.model_construct(jobs=8), spec.app_name, reset_recording_cache_backend())
+
+        events = log.read_text().split()
+        start = events.index("start-exclusive")
+        assert events[start + 1] == "end-exclusive"
+
+
 class TestFailFast:
     def test_a_failure_stops_siblings_from_starting_new_builds(self, tmp_path, monkeypatch):
         from subprocess import CalledProcessError
