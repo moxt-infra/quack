@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +27,7 @@ from botocore.exceptions import (
     ProxyConnectionError,
     ReadTimeoutError,
 )
+from loguru import logger
 
 from quack.config import CacheLimits, CloudConfig
 from quack.exceptions import CacheSecurityError, CloudStorageError, CloudStorageTransientError
@@ -42,6 +44,10 @@ TRANSIENT_ERROR_CODES = {
     "Throttling",
     "ThrottlingException",
     "TooManyRequestsException",
+    # A multipart upload lost a part on the server, e.g. after an UploadPart retried on a read timeout;
+    # a fresh upload, which gets a new upload ID, succeeds.
+    "InvalidPart",
+    "NoSuchUpload",
 }
 
 TRANSIENT_NETWORK_ERRORS = (
@@ -116,6 +122,10 @@ def _raise_cloud_storage_error(message: str, path: str, error: Exception) -> NoR
 
 # Each upload_file call may use this many connections for a multipart upload.
 _TRANSFER_CONCURRENCY = TransferConfig().max_concurrency
+
+# Whole-file attempts per upload; botocore retries a single request only once, which a slow store can exhaust.
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_DELAY_SECONDS = 2.0
 
 
 class CloudClient:
@@ -217,6 +227,21 @@ class CloudClient:
         except (Boto3Error, BotoCoreError) as e:
             _raise_cloud_storage_error("检查文件是否存在失败", path, e)
 
+    def _upload_file(self, local_file: str, key: str) -> None:
+        """Upload one file, restarting the whole transfer after a transient failure.
+
+        Each attempt starts a new multipart upload, so parts lost or left over by a failed attempt cannot affect it.
+        """
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            try:
+                self._client.upload_file(local_file, self._bucket_name, key)
+                return
+            except (ClientError, Boto3Error, BotoCoreError) as e:
+                if attempt == UPLOAD_ATTEMPTS or not _is_transient_error(e):
+                    raise
+                logger.warning(f"上传文件失败，将重试（{attempt}/{UPLOAD_ATTEMPTS}）：{local_file}：{e}")
+                time.sleep(UPLOAD_RETRY_DELAY_SECONDS * attempt)
+
     def upload(self, path: str, dest: str) -> None:
         """上传文件或目录"""
         try:
@@ -224,7 +249,7 @@ class CloudClient:
 
             if os.path.isfile(path):
                 # 上传单个文件
-                self._client.upload_file(path, self._bucket_name, key)
+                self._upload_file(path, key)
             elif os.path.isdir(path):
                 # 上传目录中的所有文件
                 for root, _, files in os.walk(path):
@@ -232,7 +257,7 @@ class CloudClient:
                         local_file = os.path.join(root, file)
                         rel_path = os.path.relpath(local_file, path)
                         object_key = f"{key}/{rel_path}" if key else rel_path
-                        self._client.upload_file(local_file, self._bucket_name, object_key)
+                        self._upload_file(local_file, object_key)
             else:
                 raise CloudStorageError(f"路径不存在或不是文件/目录：{path}")
         except (ClientError, Boto3Error, BotoCoreError) as e:
