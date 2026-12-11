@@ -33,6 +33,10 @@ from quack.config import CacheLimits, CloudConfig
 from quack.exceptions import CacheSecurityError, CloudStorageError, CloudStorageTransientError
 
 TRANSIENT_ERROR_CODES = {
+    # botocore reports the bare HTTP status when a response carries no S3 error document, as in a one-off 409
+    # on downloading an object that reads fine before and after. Conflicts reported by the S3 API itself carry
+    # a named code, so they stay fatal.
+    "409",
     "500",
     "503",
     "IncompleteBody",

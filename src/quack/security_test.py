@@ -116,8 +116,9 @@ def s3_server(*, writable: bool = False):
                 status = 200 if key in store.objects else 404
                 if self.command == "GET" and key.endswith(".tar.zst") and store.archive_status != 200:
                     status = store.archive_status
-                    code = "AccessDenied" if status == 403 else "ServiceUnavailable"
-                    data = f"<Error><Code>{code}</Code></Error>".encode()
+                    code = {403: "AccessDenied", 503: "ServiceUnavailable"}.get(status)
+                    # A status without a code stands for a response that carries no S3 error document.
+                    data = f"<Error><Code>{code}</Code></Error>".encode() if code else b""
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("ETag", '"fixture"')
@@ -583,7 +584,7 @@ def test_security_restore_preserves_identical_file_timestamp_and_replaces_modifi
         assert output.stat().st_mtime_ns > historical_time
 
 
-@pytest.mark.parametrize("status", [403, 503])
+@pytest.mark.parametrize("status", [403, 409, 503])
 def test_security_remote_archive_error_respects_normal_fallback_boundary(tmp_path, status):
     with s3_server() as (store, endpoint):
         checksum = hashlib.sha256(repr([]).encode()).hexdigest()
