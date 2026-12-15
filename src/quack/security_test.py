@@ -600,6 +600,43 @@ def test_security_remote_archive_error_respects_normal_fallback_boundary(tmp_pat
     assert not any(method == "PUT" for method, _, _ in store.requests)
 
 
+def test_cache_only_miss_exits_3_without_building_or_writing(tmp_path):
+    with s3_server(writable=True) as (store, endpoint):
+        result = run_cli(tmp_path, "--cache-only", "demo:build", endpoint=endpoint)
+    assert result.returncode == 3, result.stderr
+    assert not (tmp_path / "builds.txt").exists()
+    assert not (tmp_path / "dist").exists()
+    assert not any(method == "PUT" for method, _, _ in store.requests)
+
+
+def test_cache_only_hit_publishes_the_commit_index_a_cold_reader_restores(tmp_path):
+    with s3_server(writable=True) as (store, endpoint):
+        checksum = hashlib.sha256(repr([]).encode()).hexdigest()
+        store.seed(archive({"dist/result.txt": b"cached"}), checksum=checksum)
+        index_key = f"{ROOT}/_commits/{SHA}/demo:build.json"
+        # Only this run may produce the commit index, as on a commit whose target checksum an earlier commit built.
+        del store.objects[index_key]
+        result = run_cli(tmp_path, "--cache-only", "demo:build", endpoint=endpoint)
+        assert result.returncode == 0, result.stderr
+        assert not (tmp_path / "builds.txt").exists()
+        assert json.loads(store.objects[index_key])["format_version"] == 3
+
+        shutil.rmtree(tmp_path / "cache")
+        shutil.rmtree(tmp_path / "dist")
+        reader = run_cli(
+            tmp_path, "--load-only", "demo:build", endpoint=endpoint, settings={"QUACK_CACHE_ACCESS": "read"}
+        )
+        assert reader.returncode == 0, reader.stderr
+    assert (tmp_path / "dist/result.txt").read_text() == "cached"
+
+
+@pytest.mark.parametrize("flags", [("--cache-only", "--load-only"), ("--cache-only", "--deps-only")])
+def test_cache_only_rejects_other_execution_modes(tmp_path, flags):
+    result = run_cli(tmp_path, *flags, "demo:build")
+    assert result.returncode == 1
+    assert not (tmp_path / "builds.txt").exists()
+
+
 def test_security_corrupt_zstd_archive_can_rebuild_without_load_only(tmp_path):
     with s3_server() as (store, endpoint):
         checksum = hashlib.sha256(repr([]).encode()).hexdigest()
