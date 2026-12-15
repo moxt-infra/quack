@@ -9,11 +9,14 @@ from loguru import logger
 
 from quack.cache import TargetCacheBackendType, TargetCacheBackendTypeCloud
 from quack.config import CacheAccess, Config
-from quack.exceptions import CacheSecurityError, ConfigError
+from quack.exceptions import CacheMissError, CacheSecurityError, ConfigError
 from quack.models.target import TargetExecutionMode, run_concurrently
 from quack.spec import Spec
 from quack.utils.ci_environment import CIEnvironment
 from quack.utils.metadata import Metadata
+
+# Distinct from build failures (1) and argparse usage errors (2), so callers can build only on a miss.
+CACHE_MISS_EXIT_CODE = 3
 
 
 def execute_script(spec: Spec, name: str, arguments: list[str]) -> None:
@@ -84,6 +87,9 @@ def _execute_target(
     except CalledProcessError:
         logger.error(f"Target {name} 执行失败")
         sys.exit(1)
+    except CacheMissError as e:
+        logger.info(f"{e}，未构建，退出码 {CACHE_MISS_EXIT_CODE}")
+        sys.exit(CACHE_MISS_EXIT_CODE)
 
     # 记录成功执行的 target metadata，方便根据 commit sha 进行 load
     if (
@@ -91,6 +97,6 @@ def _execute_target(
         and ci.is_ci
         and remote_enabled
         and config.cache_access == CacheAccess.READ_WRITE
-        and mode == TargetExecutionMode.NORMAL
+        and mode in (TargetExecutionMode.NORMAL, TargetExecutionMode.CACHE_ONLY)
     ):
         TargetCacheBackendTypeCloud(config, app_name).publish_commit(target, ci.commit_sha)

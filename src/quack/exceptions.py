@@ -26,5 +26,9 @@ class CacheSecurityError(Exception):
     pass
 
 
+class CacheMissError(Exception):
+    """A cache-only execution found no restorable cache, so the caller decides whether to build."""
+
+
 class CommandTerminatedError(Exception):
     """Quack is shutting down after a signal, so no further command may start."""

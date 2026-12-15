@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from quack.cache import TargetCacheBackendType
 from quack.config import Config
-from quack.exceptions import CacheCorruptionError, CloudStorageError, CloudStorageTransientError
+from quack.exceptions import CacheCorruptionError, CacheMissError, CloudStorageError, CloudStorageTransientError
 from quack.models.target import Target, TargetExecutionMode
 
 
@@ -244,6 +244,63 @@ class TestTarget:
                 cache_backend,
                 mode=TargetExecutionMode.LOAD_ONLY,
             )
+
+    def test_execute_cache_only_hit_loads_without_building(self, mock_test_spec: mock.Mock):
+        config = Config.model_construct()
+        target = mock_test_spec.targets["quack:test"]
+        target._checksum_value = ""
+        cache_backend = reset_recording_cache_backend(exists_result=True)
+
+        with mock.patch("quack.models.command.Command.execute") as mock_build:
+            target.execute(config, mock_test_spec.app_name, cache_backend, mode=TargetExecutionMode.CACHE_ONLY)
+
+        mock_build.assert_not_called()
+        assert RecordingCacheBackend.load_calls == 1
+        assert RecordingCacheBackend.save_calls == 0
+
+    @pytest.mark.parametrize(
+        ("exists_result", "exists_error", "load_error"),
+        [
+            (False, None, None),
+            (False, CloudStorageTransientError("检查文件是否存在失败", "Could not connect to the endpoint URL"), None),
+            (True, None, CloudStorageTransientError("下载文件失败", "IncompleteBody", code="IncompleteBody")),
+            (True, None, CacheCorruptionError("缓存归档解压失败")),
+        ],
+        ids=["miss", "transient-lookup", "transient-load", "corrupt-load"],
+    )
+    def test_execute_cache_only_reports_unrestorable_cache_without_building(
+        self,
+        mock_test_spec: mock.Mock,
+        exists_result: bool,
+        exists_error: Exception | None,
+        load_error: Exception | None,
+    ):
+        config = Config.model_construct()
+        target = mock_test_spec.targets["quack:test"]
+        target._checksum_value = ""
+        cache_backend = reset_recording_cache_backend(
+            exists_result=exists_result, exists_error=exists_error, load_error=load_error
+        )
+
+        with mock.patch("quack.models.command.Command.execute") as mock_build, pytest.raises(CacheMissError):
+            target.execute(config, mock_test_spec.app_name, cache_backend, mode=TargetExecutionMode.CACHE_ONLY)
+
+        mock_build.assert_not_called()
+        assert RecordingCacheBackend.save_calls == 0
+
+    def test_execute_cache_only_raises_non_transient_cache_load_failure(self, mock_test_spec: mock.Mock):
+        config = Config.model_construct()
+        target = mock_test_spec.targets["quack:test"]
+        target._checksum_value = ""
+        cache_backend = reset_recording_cache_backend(
+            exists_result=True,
+            load_error=CloudStorageError("下载文件失败", "AccessDenied", code="AccessDenied"),
+        )
+
+        with mock.patch("quack.models.command.Command.execute") as mock_build, pytest.raises(CloudStorageError):
+            target.execute(config, mock_test_spec.app_name, cache_backend, mode=TargetExecutionMode.CACHE_ONLY)
+
+        mock_build.assert_not_called()
 
     def test_outputs_inheritance(self, mock_test_spec: mock.Mock):
         """测试 outputs 继承功能"""

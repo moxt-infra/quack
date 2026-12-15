@@ -61,6 +61,7 @@ class QuackArgs(argparse.Namespace):
     list_all: bool
     directory: str
     load_only: bool
+    cache_only: bool
     clear_expired_cache: bool
     deps_only: bool
     names: list[str]
@@ -104,6 +105,11 @@ def parse_args() -> argparse.Namespace:
         "--load-only",
         action="store_true",
         help="不执行 Target，而是从 CI 中已经编译的缓存中按 commit sha 加载 target",
+    )
+    _ = parser.add_argument(
+        "--cache-only",
+        action="store_true",
+        help="按依赖 checksum 从缓存加载 Target，未命中时不构建并以退出码 3 结束",
     )
     _ = parser.add_argument(
         "--clear-expired-cache",
@@ -231,6 +237,14 @@ def _main() -> None:
         logger.error("请指定要执行的脚本或 Target")
         sys.exit(1)
 
+    if sum((args.load_only, args.cache_only, args.deps_only)) > 1:
+        logger.error("--load-only、--cache-only 和 --deps-only 只能选择一个")
+        sys.exit(1)
+
+    if args.cache_only and len(args.names) != 1:
+        logger.error("cache-only 模式下只能指定一个 Target 名称")
+        sys.exit(1)
+
     if args.load_only:
         if len(args.names) != 1:
             logger.error("load-only 模式下只能指定一个 Target 名称")
@@ -242,10 +256,15 @@ def _main() -> None:
     name: str = args.names[0]
     arguments: list[str] = args.names[1:]
     if name in spec.scripts:
+        if args.cache_only:
+            logger.error(f"cache-only 模式只支持 Target，{name} 是脚本")
+            sys.exit(1)
         execute_script(spec, name, arguments)
     elif name in spec.targets:
         if args.load_only:
             mode = TargetExecutionMode.LOAD_ONLY
+        elif args.cache_only:
+            mode = TargetExecutionMode.CACHE_ONLY
         elif args.deps_only:
             mode = TargetExecutionMode.DEPS_ONLY
         else:

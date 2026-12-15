@@ -21,6 +21,7 @@ from pydantic import Field
 from quack.config import Config
 from quack.exceptions import (
     CacheCorruptionError,
+    CacheMissError,
     CacheSecurityError,
     CloudStorageTransientError,
     CommandTerminatedError,
@@ -138,6 +139,7 @@ class TargetExecutionMode(Enum):
     NORMAL = "normal"  # 尝试加载，不存在则重新构建
     DEPS_ONLY = "deps-only"  # 类似 normal，但仅构建依赖项
     LOAD_ONLY = "load-only"  # 仅尝试加载缓存，不进行构建
+    CACHE_ONLY = "cache-only"  # 按 checksum 加载缓存，未命中时不构建、交由调用方处理
 
 
 class TargetOutputs(BaseModel):
@@ -254,10 +256,21 @@ class Target(BaseModel):
             except CloudStorageTransientError as e:
                 if mode == TargetExecutionMode.LOAD_ONLY:
                     raise
+                if mode == TargetExecutionMode.CACHE_ONLY:
+                    raise CacheMissError(f"Target {self.name} 缓存命中检查失败：{e}") from e
                 logger.warning(f"缓存命中检查失败，将重新生成 Target {self.name}：{e}")
                 cache_exists = False
 
-            if mode == TargetExecutionMode.LOAD_ONLY:
+            if mode == TargetExecutionMode.CACHE_ONLY:
+                if not cache_exists:
+                    raise CacheMissError(f"未找到 Target {self.name} 的缓存")
+                logger.info(f"找到 Target {self.name} 的缓存，直接从缓存加载...")
+                try:
+                    with run.io_slot(timings, "加载缓存"):
+                        cache.load()
+                except (CloudStorageTransientError, CacheCorruptionError) as e:
+                    raise CacheMissError(f"Target {self.name} 缓存加载失败：{e}") from e
+            elif mode == TargetExecutionMode.LOAD_ONLY:
                 if cache_exists:
                     logger.info(f"找到 Target {self.name} 的缓存，直接从缓存加载...")
                     with run.io_slot(timings, "加载缓存"):
