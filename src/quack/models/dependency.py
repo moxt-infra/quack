@@ -54,11 +54,12 @@ class DependencyTypeSource(BaseModel):
     @functools.lru_cache(maxsize=1)
     def _get_git_ls_files() -> list[str]:
         """获取 git ls-files 列表，结果会被缓存"""
-        cmd = ["git", "ls-files"]
+        # 不带 -z 时，git 会把含非 ASCII 等特殊字符的路径转义并加引号，这些文件将匹配不到任何规则
+        cmd = ["git", "ls-files", "-z"]
         # 开发机环境下，同时计算未加入到 git 管理的文件
         if not CIEnvironment().is_ci:
             cmd.extend(["-co", "--exclude-standard"])
-        return subprocess.check_output(cmd, text=True).splitlines()
+        return subprocess.check_output(cmd, text=True).split("\0")[:-1]
 
     def get_matched_files(self) -> list[str]:
         """找出在 git 管理中，且符合条件的文件列表"""

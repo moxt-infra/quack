@@ -137,17 +137,20 @@ def s3_server(*, writable: bool = False):
         thread.join()
 
 
-def run_cli(root: Path, *args: str, endpoint: str = "", settings: dict[str, str] | None = None):
+def run_cli(
+    root: Path, *args: str, endpoint: str = "", settings: dict[str, str] | None = None, dependencies: str = "[]"
+):
     root.mkdir(exist_ok=True)
-    (root / "quack.yaml").write_text("""app_name: demo
+    (root / "quack.yaml").write_text(f"""app_name: demo
 targets:
   - name: demo:build
     description: Build a fixture
+    dependencies: {dependencies}
     outputs:
       paths: [dist]
     operations:
       build:
-        command: mkdir -p dist && printf '%s' "${FIXTURE_OUTPUT:-built}" > dist/result.txt && printf ran >> builds.txt
+        command: mkdir -p dist && printf '%s' "${{FIXTURE_OUTPUT:-built}}" > dist/result.txt && printf ran >> builds.txt
 """)
     env = {
         "PATH": os.environ["PATH"],
@@ -645,3 +648,36 @@ def test_security_corrupt_zstd_archive_can_rebuild_without_load_only(tmp_path):
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "dist/result.txt").read_text() == "built"
     assert not any(method == "PUT" for method, _, _ in store.requests)
+
+
+@pytest.mark.parametrize("name", ["guide.md", "模型与 定价.md", 'quote"tab\t.md'])
+def test_source_dependency_rebuilds_when_any_matching_git_path_changes(tmp_path, name):
+    def build(*, ci: bool) -> int:
+        result = run_cli(
+            tmp_path,
+            "demo:build",
+            settings={"QUACK_CACHE": "local", "QUACK_SAVE_FOR_LOAD": "false", "CI": "true" if ci else ""},
+            dependencies=r"[{type: source, paths: ['^docs/.*\.md$']}]",
+        )
+        assert result.returncode == 0, result.stderr
+        return (tmp_path / "builds.txt").read_text().count("ran")
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    # The pattern always matches this file, so an unmatched sibling cannot surface as a configuration error.
+    (docs / "README.md").write_text("index")
+    article = docs / name
+    article.write_text("before")
+    subprocess.run(["git", "init", "-q", tmp_path], check=True)
+    subprocess.run(["git", "-C", tmp_path, "add", "docs"], check=True)
+
+    assert build(ci=True) == 1
+    assert build(ci=True) == 1
+    article.write_text("after")
+    assert build(ci=True) == 2
+
+    # Outside CI, untracked files count and tracked files deleted from the working tree are skipped.
+    (docs / f"new-{name}").write_text("draft")
+    assert build(ci=False) == 3
+    article.unlink()
+    assert build(ci=False) == 4
