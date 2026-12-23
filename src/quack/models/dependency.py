@@ -59,7 +59,7 @@ class DependencyTypeSource(BaseModel):
         # 开发机环境下，同时计算未加入到 git 管理的文件
         if not CIEnvironment().is_ci:
             cmd.extend(["-co", "--exclude-standard"])
-        return subprocess.check_output(cmd, text=True).split("\0")[:-1]
+        return [os.fsdecode(path) for path in subprocess.check_output(cmd).split(b"\0")[:-1]]
 
     def get_matched_files(self) -> list[str]:
         """找出在 git 管理中，且符合条件的文件列表"""

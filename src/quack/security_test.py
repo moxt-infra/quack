@@ -650,7 +650,7 @@ def test_security_corrupt_zstd_archive_can_rebuild_without_load_only(tmp_path):
     assert not any(method == "PUT" for method, _, _ in store.requests)
 
 
-@pytest.mark.parametrize("name", ["guide.md", "模型与 定价.md", 'quote"tab\t.md'])
+@pytest.mark.parametrize("name", ["guide.md", "模型与 定价.md", 'quote"tab\t\r.md'])
 def test_source_dependency_rebuilds_when_any_matching_git_path_changes(tmp_path, name):
     def build(*, ci: bool) -> int:
         result = run_cli(
